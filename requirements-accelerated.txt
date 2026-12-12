@@ -1,0 +1,3 @@
+# Optional hardware-accelerated CRC32C. Install only if you want faster
+# parsing of very large segments; the application works without it.
+google-crc32c>=1.5

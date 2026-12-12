@@ -1,0 +1,528 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Kafka magic=2 日志段工作台</title>
+<style>
+:root {
+  --bg: #0f1420;
+  --panel: #182033;
+  --panel-2: #1f2a42;
+  --line: #2b3a5c;
+  --text: #dbe4f5;
+  --muted: #8ba0c4;
+  --accent: #5aa7ff;
+  --good: #46d18a;
+  --warn: #f5c451;
+  --bad: #ff6b6b;
+  --ctrl: #c093ff;
+  --pending: #f5c451;
+}
+* { box-sizing: border-box; }
+body {
+  margin: 0; font-family: "PingFang SC", "Microsoft YaHei", system-ui,
+    "Segoe UI", Roboto, sans-serif;
+  background: var(--bg); color: var(--text); font-size: 14px;
+}
+header {
+  padding: 18px 28px; border-bottom: 1px solid var(--line);
+  display: flex; align-items: baseline; gap: 16px; flex-wrap: wrap;
+  background: linear-gradient(180deg, #141c2e, #0f1420);
+}
+header h1 { font-size: 20px; margin: 0; }
+header .sub { color: var(--muted); font-size: 13px; }
+.health { margin-left: auto; font-size: 13px; color: var(--muted); }
+.health b { color: var(--good); }
+main {
+  display: grid; grid-template-columns: 360px 1fr; gap: 18px;
+  padding: 18px 28px; max-width: 1500px; margin: 0 auto;
+}
+@media (max-width: 1050px) { main { grid-template-columns: 1fr; } }
+section.panel {
+  background: var(--panel); border: 1px solid var(--line);
+  border-radius: 10px; padding: 16px; margin-bottom: 18px;
+}
+section.panel h2 {
+  font-size: 15px; margin: 0 0 12px; color: var(--accent);
+  display: flex; align-items: center; gap: 8px;
+}
+button, select, input {
+  font: inherit; color: var(--text);
+  background: var(--panel-2); border: 1px solid var(--line);
+  border-radius: 6px; padding: 7px 12px;
+}
+button { cursor: pointer; }
+button:hover { border-color: var(--accent); }
+button.primary { background: #23598f; border-color: #2f72b8; }
+button.danger { background: #5a2b36; border-color: #8a3a49; }
+button:disabled { opacity: .5; cursor: not-allowed; }
+.sample-item, .mount-item {
+  border: 1px solid var(--line); border-radius: 8px;
+  padding: 10px 12px; margin-bottom: 8px; background: var(--panel-2);
+}
+.sample-item .t, .mount-item .t { font-weight: 600; }
+.sample-item .d { color: var(--muted); font-size: 12px; margin: 4px 0 8px; }
+.row { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
+.spacer { flex: 1; }
+table { width: 100%; border-collapse: collapse; font-size: 12.5px; }
+th, td {
+  text-align: left; padding: 7px 8px;
+  border-bottom: 1px solid var(--line); vertical-align: top;
+}
+th { color: var(--muted); font-weight: 600; position: sticky; top: 0;
+  background: var(--panel); }
+.table-wrap { max-height: 420px; overflow: auto; border: 1px solid var(--line);
+  border-radius: 8px; }
+.badge {
+  display: inline-block; padding: 2px 8px; border-radius: 999px;
+  font-size: 11px; font-weight: 600;
+}
+.badge.COMMITTED, .badge.DONE, .badge.good { background: #173d2c; color: var(--good); }
+.badge.ABORTED, .badge.FAILED, .badge.bad { background: #4a2128; color: var(--bad); }
+.badge.PENDING, .badge.RUNNING, .badge.warn { background: #4a3d17; color: var(--warn); }
+.badge.CONTROL { background: #33224a; color: var(--ctrl); }
+.badge.SUPERSEDED { background: #3a3a4a; color: #b3b9d6; }
+.mono { font-family: ui-monospace, "SF Mono", Menlo, Consolas, monospace; }
+.muted { color: var(--muted); }
+.error-box {
+  border: 1px solid var(--bad); background: #3a1d22;
+  border-radius: 8px; padding: 10px 12px; margin-bottom: 10px;
+}
+.warn-box {
+  border: 1px solid var(--warn); background: #38301a;
+  border-radius: 8px; padding: 10px 12px; margin-bottom: 10px;
+}
+details { margin-top: 6px; }
+details summary { cursor: pointer; color: var(--accent); }
+.kv-key { color: #8fd3ff; }
+.tombstone { color: var(--bad); font-style: italic; }
+.tag { font-size: 11px; color: var(--muted); }
+#toast {
+  position: fixed; right: 20px; bottom: 20px; z-index: 50;
+  display: flex; flex-direction: column; gap: 8px;
+}
+.toast {
+  background: var(--panel-2); border: 1px solid var(--line);
+  border-radius: 8px; padding: 10px 14px; min-width: 240px;
+}
+.toast.ok { border-color: var(--good); }
+.toast.err { border-color: var(--bad); }
+.stat-grid { display: grid; grid-template-columns: repeat(4, 1fr); gap: 10px; }
+.stat { background: var(--panel-2); border: 1px solid var(--line);
+  border-radius: 8px; padding: 10px; }
+.stat .n { font-size: 18px; font-weight: 700; }
+.stat .l { color: var(--muted); font-size: 12px; }
+a { color: var(--accent); }
+.plan-action-KEEP { color: var(--good); }
+.plan-action-DROP { color: var(--bad); }
+.plan-action-REWRITE { color: var(--warn); }
+input[type="number"] { width: 130px; }
+</style>
+</head>
+<body>
+<header>
+  <h1>Kafka magic=2 日志段工作台</h1>
+  <span class="sub">仅支持无压缩 / gzip（单批 ≤ 8 MiB），记录须带非空键</span>
+  <span class="health" id="health">连接中…</span>
+</header>
+<main>
+  <div>
+    <section class="panel">
+      <h2>① 样本与上传</h2>
+      <div class="row" style="margin-bottom:10px">
+        <select id="sampleSelect"></select>
+        <button class="primary" id="mountSampleBtn">挂载样本分区</button>
+      </div>
+      <div id="sampleList"></div>
+      <hr style="border-color:var(--line);margin:14px 0">
+      <div class="row">
+        <input type="file" id="uploadInput" accept=".log,application/octet-stream">
+        <button id="uploadBtn">上传 .log</button>
+      </div>
+      <p class="muted" style="font-size:12px;margin:8px 0 0">
+        上传会先暂存并完整解析；解析失败不会改变任何现有挂载。
+      </p>
+    </section>
+
+    <section class="panel">
+      <h2>② 已挂载分区</h2>
+      <div id="mountList"><p class="muted">暂无挂载</p></div>
+    </section>
+
+    <section class="panel">
+      <h2>③ 消费组待读位移</h2>
+      <div class="row">
+        <span>消费组</span>
+        <input value="default" id="groupInput">
+        <span>待读位移</span>
+        <input type="number" min="0" id="offsetInput">
+        <button id="saveOffsetBtn" class="primary">保存位移</button>
+        <button id="unmountBtn" class="danger">卸载当前分区</button>
+      </div>
+      <p class="muted" style="font-size:12px">
+        修改位移或卸载分区都不会中断已经开始的压实文件下载。
+      </p>
+    </section>
+  </div>
+
+  <div>
+    <section class="panel">
+      <h2>④ 分区总览</h2>
+      <div id="overview"><p class="muted">挂载后显示批次、错误与事务总览。</p></div>
+    </section>
+
+    <section class="panel">
+      <h2>⑤ 批次视图（含非法 / 低 epoch 报批号、偏移与原因）</h2>
+      <div id="batchView"></div>
+    </section>
+
+    <section class="panel">
+      <h2>⑥ 已提交键值视图</h2>
+      <div id="kvView"></div>
+    </section>
+
+    <section class="panel">
+      <h2>⑦ 事务视图</h2>
+      <div id="txnView"></div>
+    </section>
+
+    <section class="panel">
+      <h2>⑧ 压实计划与导出</h2>
+      <div class="row" style="margin-bottom:10px">
+        <button class="primary" id="planBtn">生成压实计划（预览）</button>
+        <button class="primary" id="compactBtn">导出压实 .log</button>
+        <button id="refreshJobsBtn">刷新作业</button>
+      </div>
+      <div id="planView"></div>
+      <div id="jobsView"></div>
+    </section>
+  </div>
+</main>
+<div id="toast"></div>
+
+<script>
+const $ = (id) => document.getElementById(id);
+let currentMount = null;
+let samples = [];
+let pollTimer = null;
+
+function toast(msg, kind="ok") {
+  const el = document.createElement("div");
+  el.className = "toast " + kind;
+  el.textContent = msg;
+  $("toast").appendChild(el);
+  setTimeout(() => el.remove(), 4000);
+}
+async function api(path, opts={}) {
+  const res = await fetch(path, {
+    headers: {"Content-Type": "application/json"}, ...opts});
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(data.error || ("HTTP " + res.status));
+  return data;
+}
+function esc(s) {
+  return String(s ?? "").replace(/[&<>"']/g, c => (
+    {"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
+}
+function badge(state) {
+  return `<span class="badge ${esc(state)}">${esc(state)}</span>`;
+}
+function fmtBytes(n) {
+  if (n < 1024) return n + " B";
+  if (n < 1048576) return (n/1024).toFixed(1) + " KiB";
+  return (n/1048576).toFixed(2) + " MiB";
+}
+function textOrB64(text, b64) {
+  if (text === null || text === undefined) return `<span class="muted">bin:${esc(b64.slice(0,24))}…</span>`;
+  return esc(text);
+}
+
+async function loadHealth() {
+  try {
+    await api("/api/health");
+    $("health").innerHTML = "进程状态：<b>存活</b>";
+  } catch (e) {
+    $("health").innerHTML = `<span style="color:var(--bad)">离线</span>`;
+  }
+}
+async function loadSamples() {
+  const data = await api("/api/samples");
+  samples = data.samples;
+  $("sampleSelect").innerHTML = samples.map(s =>
+    `<option value="${esc(s.name)}">${esc(s.title)}</option>`).join("");
+  $("sampleList").innerHTML = samples.map(s => `
+    <div class="sample-item">
+      <div class="t">${esc(s.title)} <span class="tag mono">${esc(s.name)}.log · ${fmtBytes(s.size)}</span></div>
+      <div class="d">${esc(s.description)}</div>
+      <div class="row">
+        <button onclick="mountSample('${esc(s.name)}')">挂载</button>
+      </div>
+    </div>`).join("");
+}
+async function mountSample(name) {
+  try {
+    const mount = await api(`/api/samples/${encodeURIComponent(name)}/mount`,
+      {method: "POST", body: "{}"});
+    await refreshMounts();
+    selectMount(mount.id);
+    toast("样本已挂载：" + mount.id);
+  } catch (e) { toast(e.message, "err"); }
+}
+$("mountSampleBtn").onclick = () => mountSample($("sampleSelect").value);
+
+$("uploadBtn").onclick = async () => {
+  const f = $("uploadInput").files[0];
+  if (!f) return toast("请先选择 .log 文件", "err");
+  const fd = new FormData();
+  fd.append("file", f, f.name);
+  try {
+    const res = await fetch("/api/uploads", {method: "POST", body: fd});
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.error);
+    await refreshMounts();
+    selectMount(data.id);
+    toast("上传并挂载成功：" + data.id);
+  } catch (e) { toast(e.message, "err"); }
+};
+
+async function refreshMounts() {
+  const data = await api("/api/mounts");
+  const el = $("mountList");
+  if (!data.mounts.length) {
+    el.innerHTML = '<p class="muted">暂无挂载</p>';
+    currentMount = null;
+    return;
+  }
+  el.innerHTML = data.mounts.map(m => `
+    <div class="mount-item">
+      <div class="t mono">${esc(m.id)}</div>
+      <div class="d">${esc(m.name)} · ${fmtBytes(m.summary.file_size)}
+        · ${m.summary.batch_count} 批
+        ${m.summary.fatal ? '· <span style="color:var(--bad)">有致命错误</span>' : ""}
+      </div>
+      <button onclick="selectMount('${esc(m.id)}')">打开</button>
+    </div>`).join("");
+  if (!currentMount || !data.mounts.find(m => m.id === currentMount)) {
+    currentMount = data.mounts[0].id;
+  }
+}
+async function selectMount(mountId) {
+  currentMount = mountId;
+  const m = (await api("/api/mounts")).mounts.find(x => x.id === mountId);
+  if (!m) return;
+  const off = m.groups[$("groupInput").value] ?? m.groups.default ?? 0;
+  $("offsetInput").value = off;
+  await renderOverview();
+  await renderBatches();
+  await renderKv();
+  await renderTxns();
+  $("planView").innerHTML = '<p class="muted">点击“生成压实计划”预览。</p>';
+  await renderJobs();
+}
+window.selectMount = selectMount;
+window.mountSample = mountSample;
+
+function renderFatal(summary) {
+  if (!summary.fatal) return "";
+  const f = summary.fatal;
+  return `<div class="error-box">
+    <b>致命错误（解析在该位置停止，进程存活、挂载状态保留）：</b><br>
+    原因 <span class="mono">${esc(f.reason)}</span> ·
+    批号 ${f.batch_index ?? "-"} ·
+    偏移 ${f.offset ?? "-"} ·
+    字节位置 ${f.position ?? "-"}<br>
+    ${esc(f.message)}
+  </div>`;
+}
+function renderWarnings(summary) {
+  if (!summary.warnings || !summary.warnings.length) return "";
+  return `<div class="warn-box"><b>非致命告警：</b><ul style="margin:6px 0 0 18px;padding:0">
+    ${summary.warnings.map(w => `<li><span class="mono">${esc(w.reason)}</span>
+      批号 ${w.batch_index} · 偏移 ${w.offset} · ${esc(w.message)}</li>`).join("")}
+  </ul></div>`;
+}
+async function renderOverview() {
+  const m = await api(`/api/mounts/${currentMount}`);
+  const s = m.summary;
+  $("overview").innerHTML = renderFatal(s) + renderWarnings(s) + `
+    <div class="stat-grid">
+      <div class="stat"><div class="n">${fmtBytes(s.file_size)}</div><div class="l">段大小（已解析 ${fmtBytes(s.parsed_bytes)}）</div></div>
+      <div class="stat"><div class="n">${s.batch_count}</div><div class="l">完整解析批数</div></div>
+      <div class="stat"><div class="n">${s.next_offset}</div><div class="l">下一可用偏移</div></div>
+      <div class="stat"><div class="n">${s.transaction_count}</div><div class="l">事务组数</div></div>
+    </div>
+    <p class="muted" style="margin-top:10px;font-size:12px">
+      可见性规则：同生产者仅同 epoch 的 COMMIT 可见；更高 epoch 顶替旧 epoch；
+      ABORT 与未决事务的记录不出现在已提交键值中。
+    </p>`;
+}
+async function renderBatches() {
+  const data = await api(`/api/mounts/${currentMount}/batches?limit=1000`);
+  if (!data.batches.length) {
+    $("batchView").innerHTML = '<p class="muted">没有成功解析的批次。</p>';
+    return;
+  }
+  $("batchView").innerHTML = `<div class="table-wrap"><table>
+    <tr><th>批号</th><th>偏移区间</th><th>压缩</th><th>类型</th>
+      <th>生产者 / epoch / seq</th><th>状态 / 告警</th><th>记录</th></tr>
+    ${data.batches.map(b => `<tr>
+      <td class="mono">${b.index}</td>
+      <td class="mono">${b.base_offset}–${b.last_offset}<br>
+        <span class="tag">字节 ${b.file_start}–${b.file_end} (${fmtBytes(b.size_bytes)})</span></td>
+      <td>${esc(b.compression)}</td>
+      <td>${b.is_control ? '<span class="badge CONTROL">控制批</span>'
+          : b.is_transactional ? "事务数据" : "普通"}</td>
+      <td class="mono">${b.producer_id}<br><span class="tag">ep ${b.producer_epoch} / seq ${b.base_sequence}</span></td>
+      <td>${badge(b.state)}
+        ${b.warnings.map(w => `<div class="tag" style="color:var(--warn)">⚠ ${esc(w)}</div>`).join("")}</td>
+      <td>${renderRecords(b)}</td>
+    </tr>`).join("")}
+  </table></div>`;
+}
+function renderRecords(b) {
+  if (b.record_error) return `<span style="color:var(--bad)">${esc(b.record_error)}</span>`;
+  if (b.is_control) {
+    return b.records.map(r => `<span class="badge CONTROL">${esc(r.marker)}</span>
+      <span class="tag">coordEp ${r.coordinator_epoch}</span>`).join("");
+  }
+  return `<details><summary>${b.records_count} 条</summary><table>
+    <tr><th>偏移</th><th>键</th><th>值</th></tr>
+    ${b.records.map(r => `<tr>
+      <td class="mono">${r.offset}</td>
+      <td class="kv-key">${textOrB64(r.key_text, r.key_b64)}</td>
+      <td>${r.tombstone ? '<span class="tombstone">墓碑（null）</span>'
+        : textOrB64(r.value_text, r.value_b64)}</td></tr>`).join("")}
+  </table></details>`;
+}
+async function renderKv() {
+  const data = await api(`/api/mounts/${currentMount}/kv`);
+  if (!data.committed.length) {
+    $("kvView").innerHTML = '<p class="muted">没有可见的已提交记录。</p>';
+    return;
+  }
+  $("kvView").innerHTML = `<div class="table-wrap"><table>
+    <tr><th>偏移</th><th>键</th><th>最新已提交值</th></tr>
+    ${data.committed.map(r => `<tr>
+      <td class="mono">${r.offset}</td>
+      <td class="kv-key">${textOrB64(r.key_text, r.key_b64)}</td>
+      <td>${r.tombstone ? '<span class="tombstone">墓碑（null 值，键仍保留展示）</span>'
+        : textOrB64(r.value_text, r.value_b64)}</td></tr>`).join("")}
+  </table></div>`;
+}
+async function renderTxns() {
+  const data = await api(`/api/mounts/${currentMount}/transactions`);
+  if (!data.transactions.length) {
+    $("txnView").innerHTML = '<p class="muted">该段不含事务。</p>';
+    return;
+  }
+  $("txnView").innerHTML = `<div class="table-wrap"><table>
+    <tr><th>生产者</th><th>epoch</th><th>首偏移</th><th>末偏移</th>
+      <th>标记偏移</th><th>状态</th><th>涉及批号</th></tr>
+    ${data.transactions.map(t => `<tr>
+      <td class="mono">${t.producer_id}</td>
+      <td class="mono">${t.producer_epoch}</td>
+      <td class="mono">${t.first_offset}</td>
+      <td class="mono">${t.last_offset}</td>
+      <td class="mono">${t.marker_offset ?? "-"}</td>
+      <td>${badge(t.state)}</td>
+      <td class="mono">${t.batch_indexes.join(", ")}</td></tr>`).join("")}
+  </table></div>
+  <p class="muted" style="font-size:12px">最大 epoch 映射：
+    <span class="mono">${esc(JSON.stringify(data.max_producer_epoch))}</span></p>`;
+}
+
+$("saveOffsetBtn").onclick = async () => {
+  if (!currentMount) return toast("请先挂载分区", "err");
+  const group = $("groupInput").value.trim() || "default";
+  const offset = parseInt($("offsetInput").value, 10);
+  try {
+    await api(`/api/mounts/${currentMount}/groups/${encodeURIComponent(group)}`,
+      {method: "PUT", body: JSON.stringify({offset})});
+    toast("位移已保存：" + group + " = " + offset);
+  } catch (e) { toast(e.message, "err"); }
+};
+$("unmountBtn").onclick = async () => {
+  if (!currentMount) return;
+  if (!confirm("确认卸载分区 " + currentMount + "？进行中的下载不受影响。")) return;
+  await fetch(`/api/mounts/${currentMount}`, {method: "DELETE"});
+  currentMount = null;
+  await refreshMounts();
+  ["overview","batchView","kvView","txnView","planView"].forEach(id =>
+    $(id).innerHTML = '<p class="muted">—</p>');
+  toast("分区已卸载");
+};
+$("planBtn").onclick = async () => {
+  if (!currentMount) return toast("请先挂载分区", "err");
+  const group = encodeURIComponent($("groupInput").value.trim() || "default");
+  try {
+    const p = await api(`/api/mounts/${currentMount}/plan?group=${group}`);
+    renderPlan(p);
+  } catch (e) { toast(e.message, "err"); }
+};
+function renderPlan(p) {
+  $("planView").innerHTML = `
+    <div class="stat-grid" style="grid-template-columns:repeat(3,1fr)">
+      <div class="stat"><div class="n mono">${p.earliest_unread}</div><div class="l">最早待读位移</div></div>
+      <div class="stat"><div class="n mono">${p.upper_bound}</div><div class="l">压实上界（取较小值）</div></div>
+      <div class="stat"><div class="n">${p.dropped_key_records} / ${p.removed_tombstones}</div><div class="l">删除键记录 / 其中墓碑</div></div>
+    </div>
+    ${p.bound_reasons.length ? `<div class="warn-box" style="margin-top:10px">
+      上界被跨界 / 未决事务压低：<ul style="margin:6px 0 0 18px">
+      ${p.bound_reasons.map(r => `<li>生产者 ${r.producer_id} ep${r.producer_epoch}
+        （${esc(r.state)}）首偏移 ${r.first_offset} — ${esc(r.reason)}</li>`).join("")}
+      </ul></div>` : ""}
+    <div class="table-wrap" style="margin-top:10px"><table>
+      <tr><th>批号</th><th>基偏移</th><th>动作</th><th>原因</th></tr>
+      ${p.actions.map(a => `<tr>
+        <td class="mono">${a.batch_index}</td>
+        <td class="mono">${a.base_offset}</td>
+        <td class="plan-action-${esc(a.action)}">${esc(a.action)}</td>
+        <td>${esc(a.reason)}</td></tr>`).join("")}
+    </table></div>
+    <p class="muted" style="font-size:12px">未删减批与尾批按原字节复制；
+      删减批重封时保留原位移与头部字段，仅重算长度、lastOffsetDelta、maxTimestamp 与 CRC。</p>`;
+}
+$("compactBtn").onclick = async () => {
+  if (!currentMount) return toast("请先挂载分区", "err");
+  const group = $("groupInput").value.trim() || "default";
+  try {
+    const job = await api(`/api/mounts/${currentMount}/compact`,
+      {method: "POST", body: JSON.stringify({group})});
+    toast("压实作业已创建：" + job.id);
+    await renderJobs();
+  } catch (e) { toast(e.message, "err"); }
+};
+async function renderJobs() {
+  const data = await api("/api/jobs");
+  if (!data.jobs.length) {
+    $("jobsView").innerHTML = '<p class="muted">暂无作业。</p>';
+    return;
+  }
+  $("jobsView").innerHTML = `<div class="table-wrap" style="margin-top:10px"><table>
+    <tr><th>作业</th><th>分区</th><th>组</th><th>上界</th><th>状态</th>
+      <th>大小</th><th>下载</th></tr>
+    ${data.jobs.map(j => `<tr>
+      <td class="mono">${esc(j.id)}</td>
+      <td class="mono">${esc(j.mount_id)}</td>
+      <td>${esc(j.group_id)}</td>
+      <td class="mono">${j.upper_bound}</td>
+      <td>${badge(j.status)}${j.error ? `<div class="tag" style="color:var(--bad)">${esc(j.error)}</div>` : ""}</td>
+      <td>${j.size ? fmtBytes(j.size) : "-"}</td>
+      <td>${j.status === "DONE"
+        ? `<a href="${esc(j.download_url)}" download>下载 .log（支持 Range 续传）</a>`
+        : "-"}</td></tr>`).join("")}
+  </table></div>`;
+}
+$("refreshJobsBtn").onclick = renderJobs;
+
+(async function init() {
+  await loadHealth();
+  await loadSamples();
+  await refreshMounts();
+  if (currentMount) await selectMount(currentMount);
+  setInterval(loadHealth, 5000);
+})();
+</script>
+</body>
+</html>

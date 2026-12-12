@@ -1,0 +1,7 @@
+# Runtime dependency contract: NONE.
+#
+# The workbench runs entirely on the Python 3.11 standard library so the
+# Docker image builds reproducibly without network access to a package
+# index.  An optional CRC32C accelerator is listed separately in
+# requirements-accelerated.txt; the pure-Python fallback in app/crc32c.py
+# is used automatically when it is absent.
