@@ -221,6 +221,34 @@ class CompactionPlan:
             magic=batch.magic,
         )
 
+    def export_events(self):
+        """Yield the compacted output as a deterministic event stream.
+
+        Each event is one of:
+
+        * ``("range", file_start, length)`` — verbatim bytes copied straight
+          from the source segment (untouched or tail batch);
+        * ``("bytes", data)`` — a fully re-sealed batch.
+
+        Both the file-based export (:meth:`write_export`, used by the CLI)
+        and the fragment-based export (:meth:`write_fragment_export`, used by
+        the server) consume this single stream, so the two paths can never
+        drift apart in their compaction decisions.
+        """
+        view = self.view
+        for idx, batch in enumerate(view.batches):
+            if idx in self.rewritten_batches:
+                survivors = self.survivors_by_batch[idx]
+                data = self._reseal(batch, survivors)
+                self.survivors_by_batch[idx] = None
+                batch.release_records()
+                yield ("bytes", data)
+            elif idx in self.dropped_batches:
+                continue
+            else:
+                yield ("range", batch.file_start,
+                       batch.file_end - batch.file_start)
+
     def write_export(self, output_path):
         """Stream the compacted segment to *output_path*.
 
@@ -230,36 +258,29 @@ class CompactionPlan:
         """
         view = self.view
         total_in = total_out = 0
+        for batch in view.batches:
+            total_in += batch.file_end - batch.file_start
         with open(output_path, "wb") as out:
             src_path = view.path
             src = None
             if src_path is not None:
                 src = open(src_path, "rb")
             try:
-                for idx, batch in enumerate(view.batches):
-                    total_in += batch.file_end - batch.file_start
-                    if idx in self.rewritten_batches:
-                        survivors = self.survivors_by_batch[idx]
-                        data = self._reseal(batch, survivors)
+                for event in self.export_events():
+                    if event[0] == "bytes":
+                        data = event[1]
                         out.write(data)
                         total_out += len(data)
-                        # Re-sealing is done; release decoded records.
-                        self.survivors_by_batch[idx] = None
-                        batch.release_records()
-                    elif idx in self.dropped_batches:
-                        continue
                     else:
-                        length = batch.file_end - batch.file_start
+                        _kind, file_start, length = event
                         if src is not None:
                             # Copy through the same buffered writer used for
                             # rewritten batches; mixing out.write() with raw
                             # os.write() on the descriptor would reorder
                             # buffered versus direct writes.
-                            _copy_range(out, src,
-                                        batch.file_start, length)
+                            _copy_range(out, src, file_start, length)
                         else:
-                            out.write(view.buf[batch.file_start:
-                                               batch.file_end])
+                            out.write(view.buf[file_start:file_start + length])
                         total_out += length
             finally:
                 if src is not None:
@@ -272,6 +293,70 @@ class CompactionPlan:
             "dropped_batches": sorted(self.dropped_batches),
             "rewritten_batches": sorted(self.rewritten_batches),
             "upper_bound": self.upper_bound,
+        }
+
+    def write_fragment_export(self, fragment_store, source_blob,
+                              slowdown=0.0):
+        """Build a fragment manifest instead of a full-size output file.
+
+        Verbatim batches become ``range`` fragments into the pinned source
+        blob (a hard link, so the large tail costs no extra disk blocks);
+        re-sealed batches become small content-addressed blobs.  Consecutive
+        verbatim batches are coalesced into one range so the manifest stays
+        small even for a segment made of tens of thousands of batches.
+
+        ``slowdown`` sleeps after each re-sealed blob; it exists so crash
+        tests can reliably kill the process while an export is half written.
+
+        Returns the manifest document (also suitable for JSON persistence).
+        """
+        import time
+
+        from .fragments import range_fragment, blob_fragment
+
+        fragments = []
+        total_out = 0
+        range_start = range_end = None
+
+        def flush_range():
+            nonlocal range_start, range_end
+            if range_start is not None:
+                fragments.append(range_fragment(
+                    source_blob.name, range_start, range_end))
+                range_start = range_end = None
+
+        for event in self.export_events():
+            if event[0] == "range":
+                _kind, file_start, length = event
+                file_end = file_start + length
+                # Adjacent kept batches are adjacent on disk too.
+                if range_start is not None and range_end == file_start:
+                    range_end = file_end
+                else:
+                    flush_range()
+                    range_start, range_end = file_start, file_end
+                total_out += length
+            else:
+                flush_range()
+                data = event[1]
+                blob = fragment_store.add_data(data)
+                fragments.append(blob_fragment(blob))
+                total_out += len(data)
+                if slowdown:
+                    time.sleep(slowdown)
+        flush_range()
+        return {
+            "source_blob": source_blob.name,
+            "fragments": fragments,
+            "logical_size": total_out,
+            "upper_bound": self.upper_bound,
+            "stats": {
+                "input_bytes": sum(b.file_end - b.file_start
+                                   for b in self.view.batches),
+                "output_bytes": total_out,
+                "dropped_batches": sorted(self.dropped_batches),
+                "rewritten_batches": sorted(self.rewritten_batches),
+            },
         }
 
     def to_dict(self):

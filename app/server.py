@@ -2,8 +2,9 @@
 
 Deliberately built on the Python standard library so the Docker image has
 no third-party runtime dependency.  All state-changing endpoints go through
-:mod:`app.store`, which is lock-guarded; downloads stream straight from
-job files and are unaffected by later offset edits or unmounts.
+:mod:`app.store`, which is lock-guarded; downloads stream logical bytes from
+the immutable fragment store (see :mod:`app.fragments`) and are unaffected by
+later offset edits, unmounts or other exports being built concurrently.
 """
 
 import json
@@ -359,11 +360,21 @@ class Handler(BaseHTTPRequestHandler):
         raise KeyError(parts[3])
 
     def _stream_download(self, job):
-        if job.status != "DONE" or not job.path or \
-                not os.path.exists(job.path):
+        store = self.server.store
+        if job.status != "DONE":
             return self.error_response(HTTPStatus.CONFLICT,
                                        "job has no export file")
-        file_size = os.path.getsize(job.path)
+        document = store.fragments.read_manifest(job.id)
+        if document is None:
+            return self.error_response(HTTPStatus.CONFLICT,
+                                       "job has no export file")
+        from .fragments import ManifestReader
+        try:
+            reader = ManifestReader(store.fragments, document)
+        except (ValueError, KeyError):
+            return self.error_response(HTTPStatus.CONFLICT,
+                                       "job manifest is unavailable")
+        file_size = reader.logical_size
         start, end = 0, file_size - 1
         range_header = self.headers.get("Range")
         status = HTTPStatus.OK
@@ -371,8 +382,14 @@ class Handler(BaseHTTPRequestHandler):
             try:
                 spec = range_header.split("=", 1)[1].split(",")[0]
                 s, e = spec.split("-")
-                start = int(s) if s else file_size - int(e)
-                end = int(e) if e else file_size - 1
+                if s:
+                    # bytes=START- or bytes=START-END
+                    start = int(s)
+                    end = int(e) if e else file_size - 1
+                else:
+                    # Suffix form bytes=-N: the final N bytes.
+                    start = max(0, file_size - int(e))
+                    end = file_size - 1
                 end = min(end, file_size - 1)
                 if start > end or start >= file_size:
                     self.send_response(HTTPStatus.REQUESTED_RANGE_NOT_SATISFIABLE)
@@ -395,17 +412,15 @@ class Handler(BaseHTTPRequestHandler):
             self.send_header("Content-Range",
                              "bytes %d-%d/%d" % (start, end, file_size))
         self.end_headers()
-        # Stream in 1 MiB chunks; the open file handle stays valid even if
-        # the mount is unmounted while the transfer is in flight.
-        with open(job.path, "rb") as fh:
-            fh.seek(start)
-            remaining = length
-            while remaining > 0:
-                chunk = fh.read(min(remaining, 1024 * 1024))
-                if not chunk:
-                    break
+        # Stream logical bytes straight from immutable fragment blobs in
+        # 1 MiB chunks.  The blobs are independent of the mount (the source
+        # segment is pinned via a hard link), so an unmount, an offset edit
+        # or a concurrently running third job never disturbs the transfer.
+        try:
+            for chunk in reader.iter_range(start, end + 1):
                 self.wfile.write(chunk)
-                remaining -= len(chunk)
+        except (BrokenPipeError, ConnectionResetError):
+            return
 
     # -- upload ----------------------------------------------------------
     def _handle_sample_mount(self, path):
@@ -447,9 +462,12 @@ class Handler(BaseHTTPRequestHandler):
             raise ValueError("uploaded file is empty")
         view.close()
         mount = store.mount_from_path(staged, filename)
-        os.remove(staged) if os.path.exists(staged) and \
-            os.path.abspath(staged) != os.path.abspath(
-                mount.source_path) else None
+        # The staged upload and the published mount share disk blocks via a
+        # hard link; drop the staging entry once the mount is published.
+        try:
+            os.remove(staged)
+        except OSError:
+            pass
         return self.json_response(mount_to_dict(mount),
                                   HTTPStatus.CREATED)
 

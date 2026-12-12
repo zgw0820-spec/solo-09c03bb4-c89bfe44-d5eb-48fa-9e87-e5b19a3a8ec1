@@ -489,16 +489,29 @@ $("compactBtn").onclick = async () => {
   try {
     const job = await api(`/api/mounts/${currentMount}/compact`,
       {method: "POST", body: JSON.stringify({group})});
-    toast("压实作业已创建：" + job.id);
-    await renderJobs();
+    toast("压实作业已创建：" + job.id + "（后台生成中，可继续下载其他作业）");
+    scheduleJobsPoll();
   } catch (e) { toast(e.message, "err"); }
 };
+let jobsPollTimer = null;
+function scheduleJobsPoll() {
+  if (jobsPollTimer) return;
+  jobsPollTimer = setInterval(async () => {
+    try {
+      const data = await api("/api/jobs");
+      const busy = data.jobs.some(j => j.status === "RUNNING");
+      await renderJobs();
+      if (!busy) { clearInterval(jobsPollTimer); jobsPollTimer = null; }
+    } catch (e) { /* keep polling on transient errors */ }
+  }, 1000);
+}
 async function renderJobs() {
   const data = await api("/api/jobs");
   if (!data.jobs.length) {
     $("jobsView").innerHTML = '<p class="muted">暂无作业。</p>';
     return;
   }
+  if (data.jobs.some(j => j.status === "RUNNING")) scheduleJobsPoll();
   $("jobsView").innerHTML = `<div class="table-wrap" style="margin-top:10px"><table>
     <tr><th>作业</th><th>分区</th><th>组</th><th>上界</th><th>状态</th>
       <th>大小</th><th>下载</th></tr>

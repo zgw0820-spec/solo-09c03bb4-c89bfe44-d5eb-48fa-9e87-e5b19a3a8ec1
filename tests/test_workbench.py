@@ -8,7 +8,9 @@ import io
 import json
 import os
 import shutil
+import signal
 import struct
+import subprocess
 import sys
 import tempfile
 import threading
@@ -33,6 +35,8 @@ from app.segment import (parse_bytes, SegmentError, REASON_BAD_MAGIC,
                          REASON_TRUNCATED, REASON_BAD_GZIP,
                          WARN_LOW_EPOCH)
 from app.compaction import plan_compaction
+from app.fragments import ManifestReader
+from app.store import Store
 from app.server import build_server
 
 
@@ -370,6 +374,19 @@ class ServerTests(unittest.TestCase):
         except urllib.error.HTTPError as e:
             return e.code, e.headers, e.read()
 
+    def _wait_job(self, job_id, timeout=30.0):
+        """Poll until a background compaction job reaches a final state."""
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            status, _, raw = self._req("/api/jobs/%s" % job_id)
+            self.assertEqual(status, 200)
+            payload = json.loads(raw)
+            if payload["status"] in ("DONE", "FAILED", "INTERRUPTED"):
+                return payload
+            time.sleep(0.02)
+        raise AssertionError("job %s did not finish in %ss"
+                             % (job_id, timeout))
+
     def test_01_health_samples_and_mount(self):
         status, _, raw = self._req("/api/health")
         self.assertEqual(status, 200)
@@ -410,7 +427,9 @@ class ServerTests(unittest.TestCase):
         status, _, raw = self._req(
             "/api/mounts/%s/compact" % mid, "POST", {"group": "default"})
         self.assertEqual(status, 201)
-        job = json.loads(raw)
+        created = json.loads(raw)
+        self.assertEqual(created["status"], "RUNNING")
+        job = self._wait_job(created["id"])
         self.assertEqual(job["status"], "DONE")
         self.assertEqual(job["upper_bound"], 14)
         self.job_id = job["id"]
@@ -465,6 +484,698 @@ class ServerTests(unittest.TestCase):
         self.assertEqual(status, 201, raw)
         payload = json.loads(raw)
         self.assertEqual(payload["summary"]["batch_count"], 13)
+
+
+# ---------------------------------------------------------------------------
+# Fragment-store compaction: disk budget, Range, concurrency, crash recovery
+# ---------------------------------------------------------------------------
+
+SEG_BATCH_RECORDS = 1800
+SEG_BATCH_VALUE = 560
+SEG_BATCHES = 32
+
+
+def build_large_segment():
+    """~32 MiB, 32 batches of ~1 MiB; the last 30 batches form a ~31 MiB
+    verbatim tail under the tested compaction bounds."""
+    parts = []
+    base = 0
+    for idx in range(SEG_BATCHES):
+        recs = [
+            Record(base + i, 1000 + base + i,
+                   ("key-%04d" % ((base + i) % 400)).encode(),
+                   b"v" * SEG_BATCH_VALUE)
+            for i in range(SEG_BATCH_RECORDS)
+        ]
+        parts.append(build_batch(recs, base_offset=base))
+        base += SEG_BATCH_RECORDS
+    return b"".join(parts)
+
+
+def _free_bytes(path):
+    return os.statvfs(path).f_bavail * os.statvfs(path).f_frsize
+
+
+def _dir_bytes(path):
+    """Allocated blocks (hard links counted once) under *path*."""
+    total = 0
+    for root, _dirs, files in os.walk(path):
+        for name in files:
+            full = os.path.join(root, name)
+            try:
+                total += os.stat(full).st_blocks * 512
+            except OSError:
+                pass
+    return total
+
+
+class FragmentExportTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.tmp = tempfile.mkdtemp(prefix="wb-frag-")
+        cls.data_dir = os.path.join(cls.tmp, "data")
+        cls.sample_dir = os.path.join(cls.tmp, "samples")
+        cls.server = build_server(
+            "127.0.0.1", 0, cls.data_dir, cls.sample_dir)
+        cls.port = cls.server.server_address[1]
+        cls.thread = threading.Thread(
+            target=cls.server.serve_forever, daemon=True)
+        cls.thread.start()
+        cls.base = "http://127.0.0.1:%d" % cls.port
+        # Build and upload the ~32 MiB segment once for the whole class.
+        cls.blob = build_large_segment()
+        # The scenario segment is a ~32 MiB .log (kept just under the cap so
+        # the no-op export, which is byte-identical, also stays <= 32 MiB).
+        assert 31 * 1024 * 1024 <= len(cls.blob) <= 32 * 1024 * 1024, \
+            len(cls.blob)
+        cls.mount_id = cls._upload(cls.blob, "large.log")
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.server.shutdown()
+        cls.server.store.shutdown()
+        cls.server.server_close()
+        shutil.rmtree(cls.tmp, ignore_errors=True)
+
+    @classmethod
+    def _req(cls, path, method="GET", body=None, headers=None, raw=None):
+        h = dict(headers or {})
+        data = None
+        if raw is not None:
+            data = raw
+        elif body is not None:
+            data = json.dumps(body).encode()
+            h.setdefault("Content-Type", "application/json")
+        req = urllib.request.Request(cls.base + path, data=data,
+                                     method=method, headers=h)
+        try:
+            with urllib.request.urlopen(req, timeout=30) as resp:
+                return resp.status, dict(resp.headers), resp.read()
+        except urllib.error.HTTPError as e:
+            return e.code, dict(e.headers), e.read()
+
+    @classmethod
+    def _upload(cls, blob, filename):
+        boundary = "frag-boundary"
+        body = (
+            ("--%s\r\n" % boundary).encode()
+            + b'Content-Disposition: form-data; name="file"; filename="%s"\r\n'
+              % filename.encode()
+            + b"Content-Type: application/octet-stream\r\n\r\n"
+            + blob + ("\r\n--%s--\r\n" % boundary).encode())
+        status, _, raw = cls._req(
+            "/api/uploads", "POST",
+            headers={"Content-Type":
+                     "multipart/form-data; boundary=%s" % boundary},
+            raw=body)
+        assert status == 201, raw
+        return json.loads(raw)["id"]
+
+    @classmethod
+    def _wait(cls, job_id, timeout=120.0):
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            status, _, raw = cls._req("/api/jobs/%s" % job_id)
+            payload = json.loads(raw)
+            if payload["status"] in ("DONE", "FAILED", "INTERRUPTED"):
+                return payload
+            time.sleep(0.03)
+        raise AssertionError("job %s never finished" % job_id)
+
+    @classmethod
+    def _compact(cls, group, offset):
+        cls._req("/api/mounts/%s/groups/%s" % (cls.mount_id, group),
+                 "PUT", {"offset": offset})
+        status, _, raw = cls._req(
+            "/api/mounts/%s/compact" % cls.mount_id, "POST",
+            {"group": group})
+        assert status == 201, raw
+        return json.loads(raw)["id"]
+
+    def test_01_three_exports_share_the_verbatim_tail_under_4mib(self):
+        # Baseline: mount complete, no exports yet.
+        baseline = _dir_bytes(self.data_dir)
+        free_before = _free_bytes(self.data_dir)
+        peak_extra = 0
+        stop = threading.Event()
+
+        def monitor():
+            nonlocal peak_extra
+            base_free = free_before
+            while not stop.is_set():
+                used = base_free - _free_bytes(self.data_dir)
+                peak_extra = max(peak_extra, used)
+                time.sleep(0.005)
+
+        watcher = threading.Thread(target=monitor, daemon=True)
+        watcher.start()
+        try:
+            # Three consumer groups at different read positions -> three
+            # distinct compaction results, each keeping the last 30 batches
+            # (~31 MiB) byte-for-byte.
+            jobs = []
+            offsets = {
+                "g1": 2 * SEG_BATCH_RECORDS,
+                "g2": 1 * SEG_BATCH_RECORDS,
+                "g3": 0,
+            }
+            for group, offset in offsets.items():
+                jobs.append((group, self._compact(group, offset)))
+            results = [(g, self._wait(j)) for g, j in jobs]
+        finally:
+            stop.set()
+            watcher.join(timeout=2)
+
+        for group, payload in results:
+            self.assertEqual(payload["status"], "DONE", payload)
+            # No export can exceed the source segment (and hence 32 MiB).
+            self.assertLessEqual(payload["size"], len(self.blob))
+            self.assertLessEqual(payload["size"], 32 * 1024 * 1024)
+        sizes = [p["size"] for _g, p in results]
+        self.assertEqual(len(set(sizes)), 3,
+                         "the three compaction results must differ in size")
+
+        # The ~31 MiB tail is pinned once (hard link) and costs nothing extra.
+        final_extra = _dir_bytes(self.data_dir) - baseline
+        self.assertLess(final_extra, 4 * 1024 * 1024,
+                        "steady-state extra usage %d bytes" % final_extra)
+        # Peak, including temp files while the third export was being built.
+        self.assertLess(peak_extra, 4 * 1024 * 1024,
+                        "peak extra usage %d bytes" % peak_extra)
+
+        # Every output reconstructs to a valid segment, preserves the whole
+        # tail verbatim, and obeys the 32 MiB size cap.
+        view = parse_bytes(self.blob)
+        for group, payload in results:
+            _status, _h, downloaded = self._req(
+                "/api/jobs/%s/download" % payload["id"])
+            self.assertEqual(len(downloaded), payload["size"])
+            reimported = parse_bytes(downloaded)
+            self.assertIsNone(reimported.fatal, reimported.fatal)
+            base_offsets = [b.base_offset for b in reimported.batches]
+            self.assertEqual(base_offsets, sorted(set(base_offsets)))
+            # The last 30 source batches must appear byte-for-byte and in
+            # order at the end of every export.
+            tail_batches = view.batches[-30:]
+            position = len(downloaded)
+            for batch in reversed(tail_batches):
+                needle = self.blob[batch.file_start:batch.file_end]
+                position -= len(needle)
+                self.assertEqual(downloaded[position:position + len(needle)],
+                                 needle)
+            self.assertEqual(position + sum(
+                b.file_end - b.file_start for b in tail_batches),
+                len(downloaded))
+
+    def test_02_range_requests_are_byte_identical_across_fragments(self):
+        job_id = self._compact("range", 2 * SEG_BATCH_RECORDS)
+        payload = self._wait(job_id)
+        self.assertEqual(payload["status"], "DONE")
+        _st, _h, full = self._req("/api/jobs/%s/download" % job_id)
+        # Find the logical boundary between the re-sealed prefix and the
+        # first verbatim range fragment.
+        store = self.server.store.fragments
+        manifest = store.read_manifest(job_id)
+        boundary = 0
+        saw_both = {"blob": 0, "range": 0}
+        for frag in manifest["fragments"]:
+            saw_both[frag["type"]] += 1
+        self.assertGreaterEqual(saw_both["blob"], 1)
+        self.assertGreaterEqual(saw_both["range"], 1)
+        # Cumulative end of every fragment, including the cross-type seam.
+        cumulative = []
+        total = 0
+        for frag in manifest["fragments"]:
+            total += frag["length"]
+            cumulative.append(total)
+        for point in cumulative[:-1]:
+            for lo, hi in ((point - 50, point + 50),
+                           (point - 1, point + 1),
+                           (point, point + 100),
+                           (0, min(200, len(full) - 1))):
+                lo = max(lo, 0)
+                hi = min(hi, len(full) - 1)
+                if lo > hi:
+                    continue
+                status, headers, chunk = self._req(
+                    "/api/jobs/%s/download" % job_id,
+                    headers={"Range": "bytes=%d-%d" % (lo, hi)})
+                self.assertEqual(status, 206, (lo, hi))
+                self.assertEqual(chunk, full[lo:hi + 1], (lo, hi))
+                self.assertEqual(
+                    headers["Content-Range"],
+                    "bytes %d-%d/%d" % (lo, hi, len(full)))
+
+    def test_03_earlier_exports_keep_serving_while_third_is_building(self):
+        j1 = self._wait(self._compact("c1", 2 * SEG_BATCH_RECORDS))["id"]
+        j2 = self._wait(self._compact("c2", 1 * SEG_BATCH_RECORDS))["id"]
+        # A deliberately slow third export, run with per-batch sleeps so it
+        # is guaranteed to still be in flight while we read the first two.
+        old_sleep = os.environ.get("WORKBENCH_RESEAL_SLEEP")
+        os.environ["WORKBENCH_RESEAL_SLEEP"] = "0.2"
+        try:
+            j3 = self._compact("c3", 0)
+            # Give the worker time to enter its re-seal loop.
+            deadline = time.time() + 10
+            while time.time() < deadline:
+                _st, _h, raw = self._req("/api/jobs/%s" % j3)
+                if json.loads(raw)["status"] == "RUNNING":
+                    break
+                time.sleep(0.02)
+            _st, _h, state = self._req("/api/jobs/%s" % j3)
+            self.assertEqual(json.loads(state)["status"], "RUNNING")
+            for jid in (j1, j2):
+                _st, _h, full = self._req(
+                    "/api/jobs/%s/download" % jid)
+                status, _h, chunk = self._req(
+                    "/api/jobs/%s/download" % jid,
+                    headers={"Range": "bytes=128-1023"})
+                self.assertEqual(status, 206)
+                self.assertEqual(chunk, full[128:1024])
+        finally:
+            if old_sleep is None:
+                os.environ.pop("WORKBENCH_RESEAL_SLEEP", None)
+            else:
+                os.environ["WORKBENCH_RESEAL_SLEEP"] = old_sleep
+        self.assertEqual(self._wait(j3)["status"], "DONE")
+
+    def test_04_done_job_survives_unmount_via_original_link(self):
+        group = "unmount-g"
+        job_id = self._compact(group, 1 * SEG_BATCH_RECORDS)
+        payload = self._wait(job_id)
+        self.assertEqual(payload["status"], "DONE")
+        _st, _h, before = self._req(
+            "/api/jobs/%s/download" % job_id)
+        status, _, _ = self._req(
+            "/api/mounts/%s" % self.mount_id, "DELETE")
+        self.assertEqual(status, 200)
+        # The mount entry is gone, but the pinned blob keeps the job alive.
+        status, _h, after = self._req(
+            "/api/jobs/%s/download" % job_id)
+        self.assertEqual(status, 200)
+        self.assertEqual(after, before)
+        status, _h, chunk = self._req(
+            "/api/jobs/%s/download" % job_id,
+            headers={"Range": "bytes=4096-8191"})
+        self.assertEqual(status, 206)
+        self.assertEqual(chunk, before[4096:8192])
+
+
+class FragmentRecoveryTests(unittest.TestCase):
+    """Crash/restart semantics driven through a fresh Store on the same
+    on-disk fragment directory."""
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="wb-rec-")
+        self.data_dir = os.path.join(self.tmp, "data")
+        self.blob = build_large_segment()
+        self.staged = os.path.join(self.tmp, "large.log")
+        with open(self.staged, "wb") as fh:
+            fh.write(self.blob)
+        # A fixed mount id: re-mounting after a "restart" reproduces the
+        # production workflow (sample/upload re-mount) while job metadata
+        # persists independently in the fragment directory.
+        self.mount_id = "m-recovery"
+        store = Store(self.data_dir)
+        self.mount = store.mount_from_path(
+            self.staged, "large.log", mount_id=self.mount_id)
+        store.shutdown()
+
+    def tearDown(self):
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def _store(self):
+        store = Store(self.data_dir)
+        if store.get_mount(self.mount_id) is None:
+            store.mount_from_path(self.staged, "large.log",
+                                  mount_id=self.mount_id)
+        return store
+
+    def test_done_manifests_reload_as_done_after_restart(self):
+        store = self._store()
+        try:
+            job = store.create_compaction_job(self.mount.id, "default")
+            self._join(store, job)
+            self.assertEqual(job.status, "DONE")
+            document = store.fragments.read_manifest(job.id)
+            expected = ManifestReader(store.fragments, document).read_all()
+        finally:
+            store.shutdown()
+        # Simulate a full process restart: a brand new registry on the same
+        # data directory.  The mount itself does not need to come back.
+        store2 = self._store()
+        try:
+            reloaded = store2.get_job(job.id)
+            self.assertIsNotNone(reloaded)
+            self.assertEqual(reloaded.status, "DONE")
+            document2 = store2.fragments.read_manifest(job.id)
+            again = ManifestReader(store2.fragments, document2).read_all()
+            self.assertEqual(again, expected)
+        finally:
+            store2.shutdown()
+
+    def test_interrupted_half_job_is_not_downloadable_across_restarts(self):
+        # Build a job, then remove its manifest (simulating a hard stop
+        # before the atomic publication) while the RUNNING metadata remains.
+        store = self._store()
+        try:
+            job = store.create_compaction_job(self.mount.id, "default")
+            self._join(store, job)
+            self.assertEqual(job.status, "DONE")
+            os.remove(store.fragments.manifest_path(job.id))
+            # Tamper the metadata back to a pre-publication RUNNING state.
+            job.status = "RUNNING"
+            store._persist_job(job)
+        finally:
+            store.shutdown()
+
+        for restart in range(2):  # "multiple restarts"
+            store = self._store()
+            try:
+                recovered = store.get_job(job.id)
+                self.assertIsNotNone(recovered)
+                self.assertEqual(recovered.status, "INTERRUPTED")
+                self.assertIsNone(store.fragments.read_manifest(job.id))
+            finally:
+                store.shutdown()
+
+        # A previously finished job in the same directory still downloads.
+        store = self._store()
+        try:
+            good = store.create_compaction_job(self.mount.id, "default")
+            self._join(store, good)
+            self.assertEqual(good.status, "DONE")
+            doc = store.fragments.read_manifest(good.id)
+            self.assertEqual(
+                len(ManifestReader(store.fragments, doc).read_all()),
+                good.size)
+        finally:
+            store.shutdown()
+
+    def test_manifest_published_without_metadata_is_committed_on_restart(self):
+        store = self._store()
+        try:
+            job = store.create_compaction_job(self.mount.id, "default")
+            self._join(store, job)
+            # Crash window: manifest renamed, metadata update not yet done.
+            os.remove(store._meta_path(job.id))
+        finally:
+            store.shutdown()
+        store2 = self._store()
+        try:
+            recovered = store2.get_job(job.id)
+            self.assertEqual(recovered.status, "DONE")
+            self.assertEqual(recovered.size, job.size)
+        finally:
+            store2.shutdown()
+
+    def _join(self, store, job, timeout=120.0):
+        thread = job.thread
+        if thread is not None:
+            thread.join(timeout=timeout)
+            self.assertFalse(thread.is_alive(), "compaction worker hung")
+
+
+class GzipBoundaryRangeTests(unittest.TestCase):
+    """Range correctness across a re-sealed gzip batch and verbatim tail."""
+
+    def test_range_crosses_resealed_gzip_and_verbatim_tail(self):
+        tmp = tempfile.mkdtemp(prefix="wb-gz-")
+        try:
+            data_dir = os.path.join(tmp, "data")
+            sample_dir = os.path.join(tmp, "samples")
+            server = build_server("127.0.0.1", 0, data_dir, sample_dir)
+            port = server.server_address[1]
+            thread = threading.Thread(target=server.serve_forever,
+                                      daemon=True)
+            thread.start()
+            base = "http://127.0.0.1:%d" % port
+
+            def req(path, method="GET", body=None, headers=None):
+                h = dict(headers or {})
+                payload = json.dumps(body).encode() if body else None
+                if payload:
+                    h["Content-Type"] = "application/json"
+                r = urllib.request.Request(base + path, data=payload,
+                                           method=method, headers=h)
+                try:
+                    with urllib.request.urlopen(r, timeout=15) as resp:
+                        return resp.status, dict(resp.headers), resp.read()
+                except urllib.error.HTTPError as e:
+                    return e.code, dict(e.headers), e.read()
+
+            try:
+                st, _, raw = req(
+                    "/api/samples/good-interleaved/mount", "POST", {})
+                self.assertEqual(st, 201)
+                mid = json.loads(raw)["id"]
+                # Unread 16 -> bound 14: batch index 6 (plain, holds the
+                # color@10 update) is rewritten, gzip batch 10 is tail.
+                req("/api/mounts/%s/groups/default" % mid, "PUT",
+                    {"offset": 16})
+                st, _, raw = req("/api/mounts/%s/compact" % mid, "POST",
+                                 {"group": "default"})
+                jid = json.loads(raw)["id"]
+                deadline = time.time() + 15
+                while True:
+                    st, _, raw = req("/api/jobs/%s" % jid)
+                    payload = json.loads(raw)
+                    if payload["status"] in ("DONE", "FAILED"):
+                        break
+                    self.assertLess(time.time(), deadline)
+                    time.sleep(0.02)
+                self.assertEqual(payload["status"], "DONE")
+                st, _h, full = req("/api/jobs/%s/download" % jid)
+                self.assertEqual(st, 200)
+                manifest = server.store.fragments.read_manifest(jid)
+                kinds = [f["type"] for f in manifest["fragments"]]
+                self.assertIn("blob", kinds)
+                self.assertIn("range", kinds)
+                total = 0
+                for frag in manifest["fragments"][:-1]:
+                    total += frag["length"]
+                    for lo, hi in ((total - 32, total + 31),
+                                   (total - 1, total),
+                                   (total, total + 63)):
+                        lo = max(lo, 0)
+                        st, _h, chunk = req(
+                            "/api/jobs/%s/download" % jid,
+                            headers={"Range": "bytes=%d-%d" % (lo, hi)})
+                        self.assertEqual(st, 206)
+                        self.assertEqual(chunk, full[lo:hi + 1])
+            finally:
+                server.shutdown()
+                server.store.shutdown()
+                server.server_close()
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
+
+# ---------------------------------------------------------------------------
+# True process-level hard kill, then multiple restarts
+# ---------------------------------------------------------------------------
+
+class HardKillRestartTests(unittest.TestCase):
+    """Kill the real server process with SIGKILL while an export is half
+    written, restart it repeatedly against the same volume, and verify:
+
+    * previously DONE jobs keep downloading byte-identically;
+    * the interrupted half-job is never downloadable;
+    * no temp/publish artifacts survive the restarts.
+    """
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="wb-kill-")
+        self.data_dir = os.path.join(self.tmp, "data")
+        self.sample_dir = os.path.join(self.tmp, "samples")
+        os.makedirs(self.data_dir, exist_ok=True)
+        os.makedirs(self.sample_dir, exist_ok=True)
+        self.blob = build_large_segment()
+        self.driver = os.path.join(
+            os.path.dirname(os.path.abspath(__file__)), "crash_server.py")
+        self.proc = None
+        self.base = None
+
+    def tearDown(self):
+        if self.proc is not None:
+            if self.proc.poll() is None:
+                self.proc.kill()
+                self.proc.wait(timeout=10)
+            for stream in (self.proc.stdout, self.proc.stderr):
+                try:
+                    stream.close()
+                except OSError:
+                    pass
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def _start(self, reseal_sleep=None):
+        env = dict(os.environ)
+        env["PYTHONPATH"] = os.path.dirname(
+            os.path.dirname(os.path.abspath(__file__)))
+        if reseal_sleep is not None:
+            env["WORKBENCH_RESEAL_SLEEP"] = str(reseal_sleep)
+        elif "WORKBENCH_RESEAL_SLEEP" in env:
+            del env["WORKBENCH_RESEAL_SLEEP"]
+        self.proc = subprocess.Popen(
+            [sys.executable, "-I", self.driver, self.data_dir,
+             self.sample_dir],
+            env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            text=True)
+        line = self.proc.stdout.readline()
+        self.assertTrue(line.startswith("PORT="),
+                        "server did not start: %r" % line)
+        port = int(line.strip().split("=", 1)[1])
+        self.base = "http://127.0.0.1:%d" % port
+        # Wait for health.
+        deadline = time.time() + 15
+        while time.time() < deadline:
+            try:
+                with urllib.request.urlopen(self.base + "/api/health",
+                                            timeout=2) as resp:
+                    if resp.status == 200:
+                        return
+            except (urllib.error.URLError, ConnectionError):
+                time.sleep(0.1)
+        self.fail("server never became healthy")
+
+    def _stop_hard(self):
+        self.proc.send_signal(signal.SIGKILL)
+        self.proc.wait(timeout=15)
+        self.proc = None
+
+    def _req(self, path, method="GET", body=None, headers=None):
+        h = dict(headers or {})
+        data = json.dumps(body).encode() if body is not None else None
+        if data:
+            h["Content-Type"] = "application/json"
+        req = urllib.request.Request(self.base + path, data=data,
+                                     method=method, headers=h)
+        try:
+            with urllib.request.urlopen(req, timeout=30) as resp:
+                return resp.status, dict(resp.headers), resp.read()
+        except urllib.error.HTTPError as e:
+            return e.code, dict(e.headers), e.read()
+
+    def _upload(self):
+        boundary = "kill-boundary"
+        body = (
+            ("--%s\r\n" % boundary).encode()
+            + b'Content-Disposition: form-data; name="file"; '
+              b'filename="large.log"\r\n'
+            b"Content-Type: application/octet-stream\r\n\r\n"
+            + self.blob + ("\r\n--%s--\r\n" % boundary).encode())
+        req = urllib.request.Request(
+            self.base + "/api/uploads", data=body, method="POST",
+            headers={"Content-Type":
+                     "multipart/form-data; boundary=%s" % boundary})
+        with urllib.request.urlopen(req, timeout=60) as resp:
+            self.assertEqual(resp.status, 201)
+            return json.loads(resp.read())["id"]
+
+    def _wait_status(self, job_id, expected, timeout=120.0):
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            status, _, raw = self._req("/api/jobs/%s" % job_id)
+            payload = json.loads(raw)
+            if payload["status"] == expected:
+                return payload
+            time.sleep(0.05)
+        raise AssertionError("job %s never reached %s" % (job_id, expected))
+
+    def test_hard_kill_during_third_export_and_two_restarts(self):
+        # --- first process: two finished exports -------------------------
+        self._start()
+        mid = self._upload()
+        done_ids = []
+        done_bytes = []
+        for group, offset in (("g1", 2 * SEG_BATCH_RECORDS),
+                              ("g2", 1 * SEG_BATCH_RECORDS)):
+            self._req("/api/mounts/%s/groups/%s" % (mid, group),
+                      "PUT", {"offset": offset})
+            status, _, raw = self._req(
+                "/api/mounts/%s/compact" % mid, "POST",
+                {"group": group})
+            self.assertEqual(status, 201)
+            job_id = json.loads(raw)["id"]
+            payload = self._wait_status(job_id, "DONE")
+            done_ids.append(job_id)
+            status, _h, content = self._req(
+                "/api/jobs/%s/download" % job_id)
+            self.assertEqual(status, 200)
+            self.assertEqual(len(content), payload["size"])
+            done_bytes.append(content)
+
+        # --- slow third export, killed halfway ---------------------------
+        self._stop_hard()
+        self._start(reseal_sleep=0.25)
+        # Re-mount after the restart (mounts are process-local).
+        mid = self._upload()
+        # An unread position four batches in gives four re-sealed batches,
+        # each gated by the test sleep, so a reliable kill window exists.
+        self._req("/api/mounts/%s/groups/g3" % mid, "PUT",
+                  {"offset": 4 * SEG_BATCH_RECORDS})
+        status, _, raw = self._req(
+            "/api/mounts/%s/compact" % mid, "POST", {"group": "g3"})
+        self.assertEqual(status, 201)
+        half_id = json.loads(raw)["id"]
+        # Wait until the worker is demonstrably inside its re-seal loop.
+        deadline = time.time() + 15
+        blob_dir = os.path.join(self.data_dir, "fragments", "blobs")
+        while time.time() < deadline:
+            status, _, raw = self._req("/api/jobs/%s" % half_id)
+            payload = json.loads(raw)
+            resealed = [n for n in os.listdir(blob_dir)
+                        if not n.startswith("source-")]
+            if payload["status"] == "RUNNING" and resealed:
+                break
+            time.sleep(0.05)
+        else:
+            self.fail("slow export never reached a killable state")
+        status, _, raw = self._req("/api/jobs/%s" % half_id)
+        self.assertEqual(json.loads(raw)["status"], "RUNNING")
+        self._stop_hard()
+
+        # No half-written manifest or temp file may be exposed on disk.
+        job_dir = os.path.join(self.data_dir, "fragments", "jobs")
+        tmp_dir = os.path.join(self.data_dir, "fragments", "tmp")
+        self.assertFalse(
+            os.path.exists(os.path.join(job_dir, half_id + ".json")))
+        leftovers = [n for n in os.listdir(tmp_dir)] if \
+            os.path.isdir(tmp_dir) else []
+        self.assertEqual(leftovers, [])
+
+        # --- restart #1: DONE jobs resume, half job is blocked -----------
+        self._start()
+        for job_id, expected in zip(done_ids, done_bytes):
+            status, _h, content = self._req(
+                "/api/jobs/%s/download" % job_id)
+            self.assertEqual(status, 200)
+            self.assertEqual(content, expected)
+            status, _h, chunk = self._req(
+                "/api/jobs/%s/download" % job_id,
+                headers={"Range": "bytes=0-1023"})
+            self.assertEqual(status, 206)
+            self.assertEqual(chunk, expected[:1024])
+        status, _h, raw = self._req(
+            "/api/jobs/%s/download" % half_id)
+        self.assertEqual(status, 409)
+        status, _h, raw = self._req("/api/jobs/%s" % half_id)
+        self.assertEqual(json.loads(raw)["status"], "INTERRUPTED")
+
+        # --- restart #2: same guarantees, no resurrecting the half job ----
+        self._stop_hard()
+        self._start()
+        for job_id, expected in zip(done_ids, done_bytes):
+            status, _h, content = self._req(
+                "/api/jobs/%s/download" % job_id)
+            self.assertEqual(status, 200)
+            self.assertEqual(content, expected)
+        status, _h, _raw = self._req(
+            "/api/jobs/%s/download" % half_id)
+        self.assertEqual(status, 409)
+        # Temp directory stays clean after every restart's recovery sweep.
+        leftovers = os.listdir(tmp_dir) if os.path.isdir(tmp_dir) else []
+        self.assertEqual(leftovers, [])
 
 
 # ---------------------------------------------------------------------------

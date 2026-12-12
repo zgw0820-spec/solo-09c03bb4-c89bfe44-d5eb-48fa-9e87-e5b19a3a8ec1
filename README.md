@@ -44,8 +44,25 @@
   按需读取，恢复阶段逐条流式校验、不缓存记录。
 - 32 MiB 段（约 10 万个小批次）解析 + 压实的 `tracemalloc` 峰值增量
   **小于 16 MiB**（见 `tests/test_workbench.py::MemoryTests`）。
-- 压实作业导出为独立文件；**修改消费组位点或卸载分区都不会中断正在进行
-  的下载**。下载支持 HTTP Range（断点续传），按 1 MiB 分块流式传输。
+- 压实作业**不再各存一份完整文件**。挂载段会以**硬链接**钉选进不可变的
+  内容寻址片段库（`data/fragments/blobs`），与 `mounts/` 共享磁盘块；
+  导出作业只持久化一份很小的**片段清单**（`data/fragments/jobs/*.json`）：
+  - 未删减批与整段尾批 → 指向钉选源 blob 的 `range` 片段（**零额外块**，
+    任意数量的导出共享同一份 31 MiB 尾批）；
+  - 重封批 → 按 SHA-256 去重的小 blob（仅压实上界之前的前缀会产生新字节）。
+  - 对 32 MiB / 32 批、尾批约 31 MiB 的段连做三份不同压实，服务端额外占盘
+    稳态与峰值（含临时文件）均 **小于 4 MiB**，由
+    `FragmentExportTests` 实测守护。
+- 作业在后台线程生成：**第三份导出写入期间，前两份仍可随时 Range 续传**，
+    互不阻塞。下载按片段清单即时拼装逻辑文件，HTTP Range 跨过重封 gzip 批
+    与原样尾批的接缝时，返回字节与完整下载的对应区间**逐字节一致**。
+- 所有写入（blob、清单、作业元数据）都走“临时文件 + 原子 rename + fsync”。
+    强停服务后重启：已发布（DONE）的作业凭原链接继续下载；只写了一半、
+    清单未发布的作业恢复为 `INTERRUPTED`，**不可下载**，临时文件在启动时
+    清掉；多次重启结论不变（见 `HardKillRestartTests`，含真实 SIGKILL）。
+- **卸载分区**只删除挂载目录项；仍被作业清单引用的钉选 blob 保留，因此
+    已 DONE 的作业卸载后仍能用原链接续传。
+- 下载支持 HTTP Range（断点续传），按 1 MiB 分块流式传输。
 
 ## 快速开始（Docker Compose）
 
@@ -107,13 +124,14 @@ app/
   crc32c.py      纯 Python CRC32C（可选 google-crc32c 加速）
   codec.py       magic v2 批/记录编解码、零拷贝 Batch、gzip
   segment.py     防御式段解析、校验、事务分析
-  compaction.py  压实上界、动作规划、流式安全导出
+  compaction.py  压实上界、动作规划、流式导出（整文件 / 片段清单）
+  fragments.py   内容寻址片段库、硬链接钉选、清单流式 Range 读取
   samples.py     合法与损坏样本生成器
-  store.py       挂载/消费组/作业的线程安全注册表
+  store.py       挂载/消费组/作业注册表、后台作业、崩溃恢复
   server.py      标准库 HTTP API + 静态网页
   cli.py         命令行 inspect / compact
   web/index.html 单页工作台界面
-tests/           unittest 端到端测试（31 项）
+tests/           unittest 端到端测试（含 SIGKILL 强停恢复）
 scripts/         容器入口
 ```
 
@@ -125,4 +143,5 @@ python3 -I -m unittest discover -s tests -v
 
 覆盖：varint/CRC 向量、编解码往返、全部损坏样本原因、事务可见性与低 epoch
 告警、压实上界/删除/去重/空事务/逐字复制、重导入一致性、HTTP 上传与 Range
-下载、卸载不中断下载、32 MiB 内存增幅上限。
+下载、卸载不中断下载、32 MiB 内存增幅上限，以及片段化导出的额外占盘 < 4 MiB、
+跨片段 Range 逐字节一致、后台并发续传、SIGKILL 强停后多次重启恢复。
